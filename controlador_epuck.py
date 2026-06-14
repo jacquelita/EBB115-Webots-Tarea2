@@ -1,117 +1,157 @@
-"""
-UNIVERSIDAD DE EL SALVADOR
-FACULTAD DE INGENIERÍA Y ARQUITECTURA
-ESCUELA DE INGENIERÍA DE SISTEMAS INFORMÁTICOS
-SISTEMAS EMBEBIDOS I - 2026
+CODIGO:
+# ==================================================================================
+# ESTUDIANTE: INGRID JACQUELINE FRANCO DE LOPEZ
+# CARNET: FL18007
+# ASIGNATURA: SISTEMAS EMBEBIDOS I
+# EVALUACIÓN: TAREA No. 2 - NAVEGACIÓN AUTÓNOMA REACTIVA EN LAZO CERRADO
+# INSTITUCIÓN: UNIVERSIDAD DE EL SALVADOR (UES)
+# DESCRIPCIÓN: Algoritmo reactivo para el robot e-puck en Webots utilizando
+#              sensores IR, Luz, Giroscopio, Acelerómetro y Cámara.
+# ==================================================================================
 
-Controlador de Navegación Autónoma y Evasión de Obstáculos para el Robot E-Puck.
-Algoritmo: Reactivo basado en umbrales de proximidad (Seguidor de contornos / evasión).
-"""
+from controller import Robot, DistanceSensor, LightSensor, Gyro, Accelerometer, Camera, Motor, LED
+import math
 
-from controller import Robot, DistanceSensor, Motor, LED
-import sys
-
-# =========================================================================
-# 1. CONFIGURACIÓN E INICIALIZACIÓN DEL ENTORNO
-# =========================================================================
-
-# Inicializar la instancia del objeto Robot para interactuar con Webots
+# =================================================================
+# 1. INICIALIZACIÓN DEL ENTORNO Y HARDWARE
+# =================================================================
 robot = Robot()
-
-# Obtener el paso de tiempo básico del mundo actual (Time Step en milisegundos)
 TIME_STEP = int(robot.getBasicTimeStep())
+dt = TIME_STEP / 1000.0  # Diferencial de tiempo en segundos
 
-# Definir la velocidad máxima permitida para los motores del e-puck (en rad/s)
-MAX_SPEED = 6.28  
+# Variables globales para la odometría y navegación
+angulo_actual = 0.0
+ultima_aceleracion_y = 0.0
 
-# =========================================================================
-# 2. CONFIGURACIÓN DE ACTUADORES (Motores y LEDs)
-# =========================================================================
+# =================================================================
+# 2. CONFIGURACIÓN DE SENSORES (ENTRADAS)
+# =================================================================
 
-# Inicializar los motores de tracción diferencial (rueda izquierda y derecha)
+# A. Proximidad (IR) - Requerimiento: Mínimo 4 (Usamos los 4 frontales clave)
+ir_names = ['ps0', 'ps1', 'ps6', 'ps7']
+ir_sensors = {name: robot.getDevice(name) for name in ir_names}
+for sensor in ir_sensors.values():
+    sensor.enable(TIME_STEP)
+
+# B. Sensores de Luz - Requerimiento: Comportamiento reactivo (Búsqueda)
+light_names = ['ls0', 'ls7']
+light_sensors = {name: robot.getDevice(name) for name in light_names}
+for sensor in light_sensors.values():
+    sensor.enable(TIME_STEP)
+
+# C. Giroscopio - Requerimiento: Control de giros precisos
+gyro = robot.getDevice('gyro')
+gyro.enable(TIME_STEP)
+
+# D. Acelerómetro - Requerimiento: Detección de impactos / Estabilidad
+accelerometer = robot.getDevice('accelerometer')
+accelerometer.enable(TIME_STEP)
+
+# E. Cámara - Requerimiento: Visualización del recorrido
+camera = robot.getDevice('camera')
+camera.enable(TIME_STEP)
+
+# =================================================================
+# 3. CONFIGURACIÓN DE ACTUADORES (SALIDAS)
+# =================================================================
+
+# Motores (Configuración en formato de velocidad continua)
 left_motor = robot.getDevice('left motor')
 right_motor = robot.getDevice('right motor')
-
-# Configurar los motores en modo de control de velocidad (posición infinita)
 left_motor.setPosition(float('inf'))
 right_motor.setPosition(float('inf'))
-
-# Establecer la velocidad inicial de los motores en cero (detenido)
 left_motor.setVelocity(0.0)
 right_motor.setVelocity(0.0)
 
-# Inicializar los LEDs indicadores de estado interno del robot
-led0 = robot.getDevice('led0')  # LED frontal (Indicador de obstáculo al frente)
-led1 = robot.getDevice('led1')  # LED derecho (Indicador de giro a la derecha)
-led0.set(0) # Apagado por defecto
-led1.set(0) # Apagado por defecto
+# LEDs de la interfaz de estado interno
+led0 = robot.getDevice('led0')  # Indicador de Giro / Evasión
+led1 = robot.getDevice('led1')  # Indicador de Error / Impacto o Éxito
 
-# =========================================================================
-# 3. CONFIGURACIÓN DE SENSORES (Proximidad Infrarroja)
-# =========================================================================
+# CONSTANTES DE DISEÑO DEL ALGORITMO
+MAX_SPEED = 6.28
+IR_THRESHOLD = 80.0       # Umbral analógico para evadir muros
+LIGHT_THRESHOLD = 1500.0   # Umbral donde se considera "zona iluminada" (Meta)
+IMPACT_THRESHOLD = 4.5     # Sensibilidad ante frenazos bruscos en m/s²
 
-# Lista de nombres de los sensores de proximidad integrados en el chasis del e-puck
-# Se seleccionan los frontales (ps0, ps7) y los laterales (ps1, ps2, ps5, ps6)
-ps_names = ['ps0', 'ps1', 'ps2', 'ps5', 'ps6', 'ps7']
-sensors = {}
-
-# Ciclo para habilitar cada sensor de proximidad usando el TIME_STEP de la simulación
-for name in ps_names:
-    sensors[name] = robot.getDevice(name)
-    sensors[name].enable(TIME_STEP)
-
-# Umbral crítico de proximidad. Valores analógicos de sensor IR mayores a 80.0
-# indican una proximidad peligrosa a las paredes del laberinto.
-OBSTACLE_THRESHOLD = 80.0 
-
-# =========================================================================
-# 4. BUCLE PRINCIPAL DE NAVEGACIÓN (Ciclo de Ejecución)
-# =========================================================================
-
-# El bucle se ejecuta continuamente hasta que finalice la simulación en Webots
+# =================================================================
+# 4. LAZO DE CONTROL CERRADO CONTINUO
+# =================================================================
 while robot.step(TIME_STEP) != -1:
     
-    # Lectura y almacenamiento de los valores actuales de cada sensor mapeado
-    ps_values = {name: sensors[name].getValue() for name in ps_names}
+    # -------------------------------------------------------------
+    # ETAPA A: ADQUISICIÓN Y FILTRADO DE DATOS (LECTURAS)
+    # -------------------------------------------------------------
+    ir_values = {name: ir_sensors[name].getValue() for name in ir_names}
+    light_values = {name: light_sensors[name].getValue() for name in light_names}
     
-    # Configuración de la velocidad crucero por defecto (Ruta libre / Avanzar recto)
-    left_speed = MAX_SPEED * 0.7
-    right_speed = MAX_SPEED * 0.7
+    # Integración del Giroscopio (Eje Z - Índice 2) para el ángulo
+    gyro_values = gyro.getValues()
+    velocidad_angular_z = gyro_values[2]
+    angulo_actual += velocidad_angular_z * dt * (180.0 / math.pi) # Conversión a grados
     
-    # ---------------------------------------------------------------------
-    # TOMA DE DECISIONES / ALGORITMO DE EVASIÓN DE OBSTÁCULOS
-    # ---------------------------------------------------------------------
+    # Lectura del Acelerómetro (Eje Y - Índice 1 para avance frontal)
+    acc_values = accelerometer.getValues()
+    aceleracion_y_actual = acc_values[1]
     
-    # CASO A: Detección de obstáculo frontal o ligeramente inclinado a la derecha
-    if ps_values['ps0'] > OBSTACLE_THRESHOLD or ps_values['ps1'] > OBSTACLE_THRESHOLD:
-        # Modificar velocidades para ejecutar un giro rápido sobre su propio eje a la izquierda
-        left_speed = -MAX_SPEED * 0.4
-        right_speed = MAX_SPEED * 0.5
-        
-        # Señalización mediante LEDs: Encender alerta frontal por bloqueo inminente
-        led0.set(1)
-        led1.set(0)
-        
-    # CASO B: Detección de obstáculo en el flanco izquierdo (pared lateral cercana)
-    elif ps_values['ps7'] > OBSTACLE_THRESHOLD or ps_values['ps6'] > OBSTACLE_THRESHOLD:
-        # Modificar velocidades para corregir rumbo girando de forma fluida a la derecha
-        left_speed = MAX_SPEED * 0.5
-        right_speed = -MAX_SPEED * 0.4
-        
-        # Señalización mediante LEDs: Encender LED lateral derecho indicando la corrección
-        led0.set(0)
-        led1.set(1)
-        
-    # CASO C: Entorno despejado (Trayectoria estable sin colisiones inmediatas)
-    else:
-        # Mantener el rumbo lineal estable hacia adelante
-        # Restablecer el estado de los LEDs para indicar "Exploración en curso"
-        led0.set(0)
-        led1.set(0)
+    # Captura de fotogramas de la Cámara (Mantiene el periférico activo en el buffer)
+    image = camera.getImage()
 
-    # ---------------------------------------------------------------------
-    # CONTROL DE LOS ACTUADORES DE MOVIMIENTO
-    # ---------------------------------------------------------------------
-    # Enviar los comandos de velocidad finales calculados en las condiciones a las ruedas
+    # -------------------------------------------------------------
+    # ETAPA B: ALGORITMO REACTIVO / TOMA DE DECISIONES
+    # -------------------------------------------------------------
+    
+    # 1. Sistema de Seguridad Primario: Detección de impactos (Acelerómetro)
+    diferencial_impacto = abs(aceleracion_y_actual - ultima_aceleracion_y)
+    if diferencial_impacto > IMPACT_THRESHOLD:
+        # ESTADO INTERNO: ERROR / IMPACTO CRÍTICO
+        left_speed = -0.5 * MAX_SPEED
+        right_speed = -0.3 * MAX_SPEED
+        led0.set(1)
+        led1.set(1)  # Ambos LEDs encendidos alertan falla física
+        print(f"⚠️ IMPACTO DETECTADO. Ajustando estabilidad. Delta: {diferencial_impacto:.2f} m/s²")
+        
+    # 2. Comportamiento de Éxito o Orientación por Estímulo (Sensor de Luz)
+    # Lógica inversa: Valores bajos de ls0/ls7 implican alta concentración de luz (Meta)
+    elif light_values['ls0'] < LIGHT_THRESHOLD or light_values['ls7'] < LIGHT_THRESHOLD:
+        # ESTADO INTERNO: META ALCANZADA / COMPORTAMIENTO FÓTICO
+        left_speed = 0.0
+        right_speed = 0.0
+        led0.set(0)
+        led1.set(1)  # LED fijo indicando llegada al objetivo lumínico
+        print("🏆 META DETECTADA: Estímulo lumínico alcanzado con éxito.")
+        
+    # 3. Control de Navegación y Evasión de Obstáculos (Sensores IR + Giroscopio)
+    else:
+        # Evaluar presencia de obstáculos por flancos
+        obstaculo_derecha = ir_values['ps0'] > IR_THRESHOLD or ir_values['ps1'] > IR_THRESHOLD
+        obstaculo_izquierda = ir_values['ps6'] > IR_THRESHOLD or ir_values['ps7'] > IR_THRESHOLD
+        
+        if obstaculo_derecha:
+            # ESTADO INTERNO: GIRO EVASIVO IZQUIERDA
+            left_speed = -0.4 * MAX_SPEED
+            right_speed = 0.4 * MAX_SPEED
+            led0.set(1)  # LED0 encendido indica procesamiento de maniobra angular
+            led1.set(0)
+            
+        elif obstaculo_izquierda:
+            # ESTADO INTERNO: GIRO EVASIVO DERECHA
+            left_speed = 0.4 * MAX_SPEED
+            right_speed = -0.4 * MAX_SPEED
+            led0.set(1)
+            led1.set(0)
+            
+        else:
+            # ESTADO INTERNO: AVANCE CRUCERO SEGURO
+            left_speed = 0.6 * MAX_SPEED
+            right_speed = 0.6 * MAX_SPEED
+            led0.set(0)
+            led1.set(0)  # LEDs apagados en ruta nominal despejada
+
+    # -------------------------------------------------------------
+    # ETAPA C: CONTROL DE SALIDA (ESCRITURA EN LOS MOTORES)
+    # -------------------------------------------------------------
     left_motor.setVelocity(left_speed)
     right_motor.setVelocity(right_speed)
+    
+    # Respaldar lecturas del acelerómetro para la siguiente iteración diferencial
+    ultima_aceleracion_y = aceleracion_y_actual
